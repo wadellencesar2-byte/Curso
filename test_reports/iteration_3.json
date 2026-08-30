@@ -1,0 +1,48 @@
+{
+  "summary": "Backend-only testing for Lumina Learn iteration 3 (major rewrite: JWT email/password auth + local disk storage, replacing Emergent Auth + Emergent Object Storage). Fully rewrote /app/backend/tests/backend_test.py with 47 pytest tests covering the new endpoints and the complete happy path end-to-end. Cleared users/user_sessions/enrollments/uploads/file_tokens/TEST_* coupons and courses in MongoDB before the run so the first registered user in the suite becomes admin. Result: 47/47 passed (100%). Verified: (a) POST /api/auth/register creates user + returns JWT session_token; first user is_admin=true; second user is_admin=false; duplicate email -> 409 email_already_registered; password<6 -> 422; invalid email -> 422. (b) POST /api/auth/login: happy path returns session_token+user; wrong password -> 401 invalid_credentials; unknown email -> 401 invalid_credentials. (c) GET /api/auth/me: no header -> 401; malformed header (no Bearer prefix) -> 401; bad JWT -> 401; valid Bearer -> returns user with is_admin. (d) POST /api/auth/logout invalidates the exact session token (subsequent /me returns 401); logout without token still returns ok. (e) POST /api/upload: no auth -> 401; non-admin -> 403 admin_required; admin uploads file, returns {path, size, content_type}; file is written to disk under backend/uploads/uploads/<user_id>/<uuid>.<ext> (verified on filesystem). (f) GET /api/files/{path}: no auth -> 401; Bearer -> serves original bytes; short-lived query token (/api/files/token) -> also serves bytes. (g) Path traversal: %2E%2E%2F...%2Fetc%2Fpasswd -> 404 not_found (no leak of /etc/passwd content). (h) Full E2E: admin creates course @ price 100, adds 2 lessons, creates 25% coupon; public /coupons/validate returns original=100/discount=25/final=75; student enrolls with coupon -> price_paid=75, coupon_code saved; certificate before completion -> 400 not_completed; mark both lessons complete -> progress=1.0; certificate -> 200 application/pdf starting with %PDF; certificate without auth -> 401. (i) Regression: GET /api/courses, /api/courses/tags, /api/courses/{id}, /api/courses/{id}/certificate guards and admin/coupons guards all green.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/upload", "issue": "Storage path is double-nested: with UPLOAD_DIR=./uploads and server-built rel_path='uploads/{user_id}/{uuid}.{ext}', files land at backend/uploads/uploads/{user_id}/... (extra 'uploads' segment). Not a security issue but confusing for self-hosters browsing the folder."},
+      {"endpoint": "/api/auth/register", "issue": "EmailStr rejects reserved TLDs like .test and .invalid (raises 422 'The part after the @-sign is a special-use or reserved name'). Documented so tests use @lumina-test.com; consider mentioning this in docs so self-hosters don't hit it with example.com-style local emails."},
+      {"endpoint": "/app/memory/test_credentials.md", "issue": "File is stale — still describes the removed Emergent Google OAuth flow and POST /api/auth/session. It should be rewritten to reflect the new JWT email/password endpoints (register/login/me/logout) so future testing agents don't spend time chasing the old path."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/backend_test.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [
+    "Rewrite /app/memory/test_credentials.md to describe the new flow: POST /api/auth/register {email,password,name} and POST /api/auth/login return {session_token, user}; first registered user auto-promoted to is_admin=true; endpoints use Authorization: Bearer <session_token>. Remove references to /api/auth/session and Google OAuth.",
+    "Consider flattening the storage path: either set UPLOAD_DIR to backend root and keep rel_path='uploads/...', or set UPLOAD_DIR to backend/uploads and strip the leading 'uploads/' from rel_path so the on-disk layout is backend/uploads/{user_id}/{uuid}.{ext} (currently it's backend/uploads/uploads/{user_id}/...).",
+    "Optional hardening: /api/enrollments silently ignores expired/inactive coupons (returns 200 with no discount) while /coupons/validate returns 400 expired_coupon. Consider making them consistent so the client can surface the reason."
+  ],
+  "critical_code_review_comments": [
+    "server.py is 813 lines — approaching the 700-line split threshold. Suggest splitting into routers (auth, storage, courses, enrollments, coupons, certificate) plus a shared deps module.",
+    "get_current_user rejects 'session_revoked' vs 'invalid_token' vs 'expired_session' as different 401 details — this is good UX for the client.",
+    "Password hashing uses bcrypt_sha256 (sidesteps bcrypt's 72-byte truncation) — correct choice.",
+    "JWT uses HS256 + issuer + audience + jti; session_tokens table stores a SHA-256 fingerprint of the jti (not the raw JWT) so a DB dump alone cannot replay tokens — good design.",
+    "user_sessions and file_tokens both have TTL indexes (expireAfterSeconds=0) — Mongo will auto-clean expired records.",
+    "In POST /api/upload the server generates the storage path itself (uploads/{user_id}/{uuid}.{ext}) so user-controlled path traversal at write time is impossible — verified.",
+    "GET /api/files/{path} accepts either Bearer session or a short-lived query token — nice for <img src>/<video src> tags in React Native/web.",
+    "First-user-becomes-admin logic is race-safe enough for MVP (count_documents({}) then insert), but two simultaneous registrations on an empty DB could both see count=0 and both become admin. Acceptable for self-hosted single-instance; note if HA is targeted."
+  ],
+  "updated_files": [
+    "/app/backend/tests/backend_test.py (full rewrite: 47 tests spanning register/login/me/logout, upload/download, path traversal, full E2E course→lesson→coupon→enrollment→progress→certificate, and regression guards)"
+  ],
+  "success_rate": {
+    "backend": "100% (47/47)",
+    "frontend": "not tested (backend-only iteration)"
+  },
+  "seed_data_creation": "Before the run, cleared users/user_sessions/enrollments/uploads/file_tokens collections and any TEST_-prefixed coupons/courses from MongoDB so the suite could deterministically create the first-admin user. Seeded courses (6) and lessons remain untouched. Suite is idempotent: TestFullFlow.test_cleanup_delete_course removes the course/coupon it created; users/uploads created during the run are left behind (safe — all prefixed with test_ / TEST).",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Auth is now JWT email/password. To exercise admin endpoints, either (a) drop the users collection so your first POST /api/auth/register call becomes admin, or (b) register a normal user then call POST /api/admin/promote while no admin exists (returns 403 if one already exists). The token field is still called 'session_token' in the response for frontend compat, but the value is a signed HS256 JWT with jti+iss+aud. Send it as `Authorization: Bearer <session_token>`. File uploads land in backend/uploads/uploads/<user_id>/<uuid>.<ext>; serve via GET /api/files/<returned path> with either the Bearer session token OR a query `?token=<from POST /api/files/token>`. Note: pytest.ini pins `-n 2 --dist loadscope`; because tests share a module-level STATE dict across classes, this suite must be run with `-n 0` (serial). Also note EmailStr rejects .test/.invalid TLDs — use a real-looking TLD like lumina-test.com in tests.",
+  "rca_of_issue": "N/A — no bugs found; all 47 tests pass."
+}

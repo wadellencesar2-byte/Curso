@@ -1,11 +1,11 @@
 # Lumina Learn - Product Requirements
 
 ## Vision
-A Portuguese-language mobile course marketplace (Udemy/Hotmart style) built with Expo React Native + FastAPI + MongoDB. Alunos discover, enroll and watch video courses; Admins manage courses and upload MP4 videos + thumbnails.
+A Portuguese-language course marketplace (Udemy/Hotmart style) built with Expo React Native (mobile + web via react-native-web) + FastAPI + MongoDB. **Fully self-hosted** — no dependencies on the Emergent platform: JWT email/password auth and local disk file storage. Users can clone the repo and run it on any VPS or cloud service.
 
 ## Users
-- **Aluno**: signs in with Google, discovers, enrolls (simulated), watches video lessons, tracks progress.
-- **Admin**: first Google account to log in (or promoted via `/api/admin/promote` when no admin exists). Can create/edit/delete courses, add/remove lessons, upload MP4 videos and thumbnail images via Emergent Object Storage.
+- **Aluno**: registers with email/password, logs in, discovers courses, enrolls (simulated), watches video lessons, tracks progress, downloads certificate on 100%.
+- **Admin**: first registered account is auto-admin. Can create/edit/delete courses, add/remove lessons, upload MP4 videos + thumbnails, and manage discount coupons.
 
 ## Core Features (Implemented)
 - Google Auth (Emergent managed) — mobile + web session flow with `expo-secure-store`/`localStorage`.
@@ -24,9 +24,10 @@ A Portuguese-language mobile course marketplace (Udemy/Hotmart style) built with
 - Design: Dark theme (#0D0D12) with Orange (#FF6B35) primary + Purple (#9D4EDD) accents.
 
 ## Integrations
-- **Emergent Google Auth**: `POST /api/auth/session` exchanges `session_id` → `session_token`.
-- **Emergent Object Storage**: Videos and images uploaded via `POST /api/upload`, served through `GET /api/files/{path}?token=`.
-- **Emergent LLM Key**: used only for Object Storage init (`EMERGENT_LLM_KEY` in backend/.env).
+- **JWT Auth (self-hosted)**: `POST /api/auth/register` + `POST /api/auth/login` return a JWT bearer session_token. Password hashed with `bcrypt_sha256`. Sessions revocable via MongoDB `user_sessions` (TTL 7 days).
+- **Local disk storage**: Videos and thumbnails uploaded via `POST /api/upload`, stored under `backend/uploads/{user_id}/*`, served through `GET /api/files/{path}?token=` (short-lived token) or `Authorization: Bearer <jwt>`.
+- **PDF certificates**: `reportlab` renders the certificate on demand when enrollment progress is 100%.
+- **No external services** — no Google OAuth, no S3, no Emergent Object Storage.
 
 ## Business Enhancement Idea
 - Add referral codes / affiliate links so each aluno can share courses and get a % of simulated revenue back as store credit — perfect fit for the Hotmart-style e-learning space and drives viral growth.

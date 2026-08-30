@@ -1,20 +1,22 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Header, UploadFile, File, Form, Query, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi import FastAPI, APIRouter, HTTPException, Header, UploadFile, File, Form, Query
+from fastapi.responses import Response
 from fastapi.concurrency import run_in_threadpool
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
+from passlib.context import CryptContext
+from pydantic import BaseModel, Field, EmailStr
+from typing import List, Optional
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from hashlib import sha256
 import os
 import io
 import logging
 import uuid
 import secrets
-from pathlib import Path
-from pydantic import BaseModel, Field
-from typing import List, Optional
-from datetime import datetime, timezone, timedelta
-import httpx
-import requests
+import jwt
+import mimetypes
 from reportlab.lib.pagesizes import landscape, A4
 from reportlab.lib.colors import HexColor
 from reportlab.pdfgen import canvas as pdf_canvas
@@ -32,64 +34,35 @@ mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
-# Object storage
-STORAGE_BASE = (os.environ.get("INTEGRATION_PROXY_URL") or "").strip() or "https://integrations.emergentagent.com"
-STORAGE_URL = STORAGE_BASE.rstrip("/") + "/objstore/api/v1/storage"
-EMERGENT_KEY = os.environ.get("EMERGENT_LLM_KEY")
-APP_NAME = os.environ.get("APP_NAME", "lumina-learn")
-storage_key: Optional[str] = None
+# JWT
+JWT_SECRET = os.environ['JWT_SECRET']
+JWT_ISSUER = os.getenv('JWT_ISSUER', 'lumina-learn')
+JWT_AUDIENCE = os.getenv('JWT_AUDIENCE', 'lumina-learn-client')
+ACCESS_TOKEN_DAYS = int(os.getenv('ACCESS_TOKEN_DAYS', '7'))
 
-def init_storage():
-    global storage_key
-    if storage_key:
-        return storage_key
-    resp = requests.post(f"{STORAGE_URL}/init", json={"emergent_key": EMERGENT_KEY}, timeout=30)
-    resp.raise_for_status()
-    storage_key = resp.json()["storage_key"]
-    return storage_key
+# Local disk storage
+UPLOAD_DIR = Path(os.getenv('UPLOAD_DIR', str(ROOT_DIR / 'uploads'))).resolve()
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-def put_object(path: str, data: bytes, content_type: str) -> dict:
-    key = init_storage()
-    resp = requests.put(
-        f"{STORAGE_URL}/objects/{path}",
-        headers={"X-Storage-Key": key, "Content-Type": content_type},
-        data=data,
-        timeout=300,
-    )
-    resp.raise_for_status()
-    return resp.json()
-
-def get_object(path: str):
-    global storage_key
-    key = init_storage()
-    resp = requests.get(
-        f"{STORAGE_URL}/objects/{path}",
-        headers={"X-Storage-Key": key},
-        timeout=60,
-    )
-    if resp.status_code == 503:
-        storage_key = None
-        key = init_storage()
-        resp = requests.get(
-            f"{STORAGE_URL}/objects/{path}",
-            headers={"X-Storage-Key": key},
-            timeout=60,
-        )
-    resp.raise_for_status()
-    return resp.content, resp.headers.get("Content-Type", "application/octet-stream")
+# Password hashing (bcrypt_sha256 sidesteps bcrypt's 72-byte password truncation)
+pwd_context = CryptContext(schemes=["bcrypt_sha256"], deprecated="auto")
 
 
-app = FastAPI()
+app = FastAPI(title="Lumina Learn API")
 api_router = APIRouter(prefix="/api")
 
+
 # ---------- Models ----------
-class User(BaseModel):
-    user_id: str
-    email: str
-    name: str
-    picture: Optional[str] = None
-    is_admin: bool = False
-    created_at: datetime
+class RegisterIn(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=6, max_length=200)
+    name: str = Field(min_length=1, max_length=100)
+
+
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
 
 class Lesson(BaseModel):
     lesson_id: str
@@ -99,32 +72,7 @@ class Lesson(BaseModel):
     order: int = 0
     duration_minutes: int = 0
     video_path: Optional[str] = None
-    created_at: datetime
 
-class Course(BaseModel):
-    course_id: str
-    title: str
-    subtitle: Optional[str] = ""
-    description: str = ""
-    instructor_name: str = ""
-    instructor_avatar: Optional[str] = None
-    thumbnail_path: Optional[str] = None
-    price: float = 0.0
-    tags: List[str] = []
-    level: str = "iniciante"
-    rating: float = 4.7
-    students: int = 0
-    created_by: Optional[str] = None
-    is_published: bool = True
-    created_at: datetime
-
-class Enrollment(BaseModel):
-    enrollment_id: str
-    user_id: str
-    course_id: str
-    progress: float = 0.0
-    completed_lessons: List[str] = []
-    enrolled_at: datetime
 
 class CourseCreateIn(BaseModel):
     title: str
@@ -136,6 +84,7 @@ class CourseCreateIn(BaseModel):
     price: float = 0.0
     tags: List[str] = []
     level: str = "iniciante"
+
 
 class CourseUpdateIn(BaseModel):
     title: Optional[str] = None
@@ -149,6 +98,7 @@ class CourseUpdateIn(BaseModel):
     level: Optional[str] = None
     is_published: Optional[bool] = None
 
+
 class LessonCreateIn(BaseModel):
     title: str
     description: Optional[str] = ""
@@ -156,29 +106,87 @@ class LessonCreateIn(BaseModel):
     duration_minutes: int = 0
     video_path: Optional[str] = None
 
-class SessionExchangeIn(BaseModel):
-    session_id: str
+
+class LessonVideoIn(BaseModel):
+    video_path: str
+
 
 class LessonProgressIn(BaseModel):
     completed: bool = True
 
+
+class CouponCreateIn(BaseModel):
+    code: str
+    discount_percent: float
+    valid_days: int = 30
+
+
+class CouponValidateIn(BaseModel):
+    code: str
+    course_id: str
+
+
 # ---------- Auth helpers ----------
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _token_fingerprint(jti: str) -> str:
+    return sha256(jti.encode()).hexdigest()
+
+
+def _make_jwt(user_id: str) -> tuple[str, str, datetime]:
+    issued = _now()
+    expires = issued + timedelta(days=ACCESS_TOKEN_DAYS)
+    jti = secrets.token_urlsafe(32)
+    payload = {"sub": user_id, "jti": jti, "iat": issued, "exp": expires,
+               "iss": JWT_ISSUER, "aud": JWT_AUDIENCE}
+    return jwt.encode(payload, JWT_SECRET, algorithm="HS256"), jti, expires
+
+
+def _public_user(u: dict) -> dict:
+    return {"user_id": u["user_id"], "email": u["email"], "name": u["name"],
+            "picture": u.get("picture"), "is_admin": bool(u.get("is_admin", False))}
+
+
+async def _issue_session(user: dict) -> dict:
+    token, jti, expires = _make_jwt(user["user_id"])
+    await db.user_sessions.insert_one({
+        "session_token": _token_fingerprint(jti),
+        "user_id": user["user_id"],
+        "created_at": _now(),
+        "expires_at": expires,
+    })
+    return {"session_token": token, "expires_at": expires, "user": _public_user(user)}
+
+
 async def get_current_user(authorization: Optional[str] = Header(None)) -> dict:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="not_authenticated")
     token = authorization.split(" ", 1)[1].strip()
-    session = await db.user_sessions.find_one({"session_token": token}, {"_id": 0})
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=["HS256"],
+                             issuer=JWT_ISSUER, audience=JWT_AUDIENCE)
+        user_id = payload["sub"]
+        jti = payload["jti"]
+    except (jwt.InvalidTokenError, KeyError):
+        raise HTTPException(status_code=401, detail="invalid_token")
+    session = await db.user_sessions.find_one(
+        {"session_token": _token_fingerprint(jti), "user_id": user_id},
+        {"_id": 0},
+    )
     if not session:
-        raise HTTPException(status_code=401, detail="invalid_session")
+        raise HTTPException(status_code=401, detail="session_revoked")
     exp = session["expires_at"]
     if exp.tzinfo is None:
         exp = exp.replace(tzinfo=timezone.utc)
-    if exp < datetime.now(timezone.utc):
+    if exp < _now():
         raise HTTPException(status_code=401, detail="expired_session")
-    user = await db.users.find_one({"user_id": session["user_id"]}, {"_id": 0})
+    user = await db.users.find_one({"user_id": user_id}, {"_id": 0})
     if not user:
         raise HTTPException(status_code=401, detail="user_not_found")
     return user
+
 
 async def require_admin(authorization: Optional[str] = Header(None)) -> dict:
     user = await get_current_user(authorization)
@@ -186,128 +194,130 @@ async def require_admin(authorization: Optional[str] = Header(None)) -> dict:
         raise HTTPException(status_code=403, detail="admin_required")
     return user
 
-# ---------- Routes: auth ----------
-@api_router.post("/auth/session")
-async def auth_session(payload: SessionExchangeIn):
-    session_id = payload.session_id
-    if not session_id:
-        raise HTTPException(status_code=400, detail="missing_session_id")
-    try:
-        async with httpx.AsyncClient(timeout=30) as ac:
-            r = await ac.get(
-                "https://demobackend.emergentagent.com/auth/v1/env/oauth/session-data",
-                headers={"X-Session-ID": session_id},
-            )
-    except Exception:
-        raise HTTPException(status_code=401, detail="auth_failed")
-    if r.status_code != 200:
-        raise HTTPException(status_code=401, detail="auth_failed")
-    data = r.json()
-    email = data.get("email")
-    name = data.get("name") or email
-    picture = data.get("picture")
-    session_token = data.get("session_token")
-    if not (email and session_token):
-        raise HTTPException(status_code=401, detail="auth_incomplete")
 
-    existing = await db.users.find_one({"email": email}, {"_id": 0})
-    total_users = await db.users.count_documents({})
-    if existing:
-        user_id = existing["user_id"]
-        is_admin = existing.get("is_admin", False)
-        await db.users.update_one(
-            {"user_id": user_id},
-            {"$set": {"name": name, "picture": picture}}
-        )
-    else:
-        user_id = f"user_{uuid.uuid4().hex[:12]}"
-        is_admin = total_users == 0  # first user becomes admin
-        await db.users.insert_one({
-            "user_id": user_id,
-            "email": email,
-            "name": name,
-            "picture": picture,
-            "is_admin": is_admin,
-            "created_at": datetime.now(timezone.utc),
-        })
+# ---------- Auth endpoints ----------
+@api_router.post("/auth/register")
+async def register(body: RegisterIn):
+    email = str(body.email).strip().lower()
+    if await db.users.find_one({"email": email}, {"_id": 0}):
+        raise HTTPException(status_code=409, detail="email_already_registered")
+    total = await db.users.count_documents({})
+    user = {
+        "user_id": f"user_{uuid.uuid4().hex[:12]}",
+        "email": email,
+        "name": body.name.strip(),
+        "picture": None,
+        "is_admin": total == 0,  # first user becomes admin
+        "password_hash": pwd_context.hash(body.password),
+        "created_at": _now(),
+    }
+    await db.users.insert_one(user)
+    return await _issue_session(user)
 
-    expires_at = datetime.now(timezone.utc) + timedelta(days=7)
-    await db.user_sessions.insert_one({
-        "session_token": session_token,
-        "user_id": user_id,
-        "expires_at": expires_at,
-        "created_at": datetime.now(timezone.utc),
-    })
 
-    user_doc = await db.users.find_one({"user_id": user_id}, {"_id": 0})
-    return {"session_token": session_token, "user": user_doc}
+@api_router.post("/auth/login")
+async def login(body: LoginIn):
+    email = str(body.email).strip().lower()
+    user = await db.users.find_one({"email": email}, {"_id": 0})
+    # Verify a hash even on missing user to reduce timing leaks.
+    valid = pwd_context.verify(body.password, user["password_hash"]) if user else \
+            pwd_context.verify(body.password, pwd_context.hash("dummy"))
+    if not user or not valid:
+        raise HTTPException(status_code=401, detail="invalid_credentials")
+    return await _issue_session(user)
 
 
 @api_router.get("/auth/me")
 async def auth_me(authorization: Optional[str] = Header(None)):
     user = await get_current_user(authorization)
-    return {"user": user}
+    return {"user": _public_user(user)}
 
 
 @api_router.post("/auth/logout")
 async def auth_logout(authorization: Optional[str] = Header(None)):
     if authorization and authorization.startswith("Bearer "):
         token = authorization.split(" ", 1)[1].strip()
-        await db.user_sessions.delete_one({"session_token": token})
+        try:
+            payload = jwt.decode(token, JWT_SECRET, algorithms=["HS256"],
+                                 issuer=JWT_ISSUER, audience=JWT_AUDIENCE,
+                                 options={"verify_exp": False})
+            if payload.get("jti"):
+                await db.user_sessions.delete_one(
+                    {"session_token": _token_fingerprint(payload["jti"])}
+                )
+        except jwt.InvalidTokenError:
+            pass
     return {"ok": True}
 
 
-# ---------- Storage / files ----------
+@api_router.post("/admin/promote")
+async def promote_self(authorization: Optional[str] = Header(None)):
+    user = await get_current_user(authorization)
+    any_admin = await db.users.find_one({"is_admin": True}, {"_id": 0})
+    if any_admin and any_admin["user_id"] != user["user_id"]:
+        raise HTTPException(status_code=403, detail="admin_exists")
+    await db.users.update_one({"user_id": user["user_id"]}, {"$set": {"is_admin": True}})
+    return {"ok": True}
+
+
+# ---------- Local storage ----------
+def _safe_upload_path(rel_path: str) -> Path:
+    # Prevent path traversal - resolved path must stay inside UPLOAD_DIR.
+    candidate = (UPLOAD_DIR / rel_path).resolve()
+    try:
+        candidate.relative_to(UPLOAD_DIR)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="invalid_path")
+    return candidate
+
+
 @api_router.post("/upload")
 async def upload_file(file: UploadFile = File(...), kind: str = Form("image"),
-                      authorization: Optional[str] = Header(None)):
+                       authorization: Optional[str] = Header(None)):
     user = await get_current_user(authorization)
     if not user.get("is_admin"):
         raise HTTPException(status_code=403, detail="admin_required")
     data = await file.read()
     ext = (file.filename or "").split(".")[-1].lower() or ("mp4" if kind == "video" else "jpg")
-    path = f"{APP_NAME}/uploads/{user['user_id']}/{uuid.uuid4().hex}.{ext}"
-    content_type = file.content_type or ("video/mp4" if kind == "video" else "image/jpeg")
-    try:
-        result = await run_in_threadpool(put_object, path, data, content_type)
-    except requests.HTTPError as e:
-        raise HTTPException(status_code=502, detail=f"storage_error: {e.response.status_code}")
+    rel_path = f"{user['user_id']}/{uuid.uuid4().hex}.{ext}"
+    dest = _safe_upload_path(rel_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    def _write():
+        with open(dest, "wb") as f:
+            f.write(data)
+    await run_in_threadpool(_write)
+
+    content_type = file.content_type or mimetypes.guess_type(dest.name)[0] or "application/octet-stream"
     await db.uploads.insert_one({
-        "path": result["path"],
+        "path": rel_path,
         "owner_id": user["user_id"],
         "kind": kind,
         "content_type": content_type,
-        "size": result.get("size"),
-        "created_at": datetime.now(timezone.utc),
+        "size": len(data),
+        "created_at": _now(),
     })
-    return {"path": result["path"], "size": result.get("size"), "content_type": content_type}
+    return {"path": rel_path, "size": len(data), "content_type": content_type}
 
-
-def _issue_file_token(path: str, user_id: str) -> str:
-    tok = secrets.token_urlsafe(24)
-    # short-lived: 6h
-    return tok  # we store synchronously below
 
 @api_router.post("/files/token")
-async def create_file_token(path: str = Query(...), authorization: Optional[str] = Header(None)):
+async def create_file_token(path: str = Query(...),
+                             authorization: Optional[str] = Header(None)):
     user = await get_current_user(authorization)
     up = await db.uploads.find_one({"path": path}, {"_id": 0})
     if not up:
         raise HTTPException(status_code=404, detail="not_found")
     tok = secrets.token_urlsafe(24)
     await db.file_tokens.insert_one({
-        "token": tok,
-        "path": path,
-        "user_id": user["user_id"],
-        "expires_at": datetime.now(timezone.utc) + timedelta(hours=6),
+        "token": tok, "path": path, "user_id": user["user_id"],
+        "expires_at": _now() + timedelta(hours=6),
     })
     return {"token": tok}
 
 
 @api_router.get("/files/{path:path}")
 async def serve_file(path: str, token: Optional[str] = Query(None),
-                     authorization: Optional[str] = Header(None)):
-    # allow either Bearer session or file token
+                      authorization: Optional[str] = Header(None)):
     authorized = False
     if authorization and authorization.startswith("Bearer "):
         try:
@@ -321,31 +331,36 @@ async def serve_file(path: str, token: Optional[str] = Query(None),
             exp = rec["expires_at"]
             if exp.tzinfo is None:
                 exp = exp.replace(tzinfo=timezone.utc)
-            if exp >= datetime.now(timezone.utc):
+            if exp >= _now():
                 authorized = True
     if not authorized:
         raise HTTPException(status_code=401, detail="not_authenticated")
     up = await db.uploads.find_one({"path": path}, {"_id": 0})
     if not up:
         raise HTTPException(status_code=404, detail="not_found")
-    try:
-        content, ctype = await run_in_threadpool(get_object, path)
-    except requests.HTTPError as e:
-        raise HTTPException(status_code=502, detail=f"storage_error: {e.response.status_code}")
-    return Response(content=content, media_type=ctype)
+    dest = _safe_upload_path(path)
+    if not dest.exists():
+        raise HTTPException(status_code=404, detail="not_found")
+
+    def _read():
+        with open(dest, "rb") as f:
+            return f.read()
+    content = await run_in_threadpool(_read)
+    return Response(content=content, media_type=up.get("content_type", "application/octet-stream"))
 
 
 # ---------- Courses ----------
 async def _lesson_count(course_id: str) -> int:
     return await db.lessons.count_documents({"course_id": course_id})
 
+
 async def _course_public(course: dict) -> dict:
     course["lessons_count"] = await _lesson_count(course["course_id"])
     return course
 
+
 @api_router.get("/courses")
-async def list_courses(tag: Optional[str] = None, q: Optional[str] = None,
-                        limit: int = 50):
+async def list_courses(tag: Optional[str] = None, q: Optional[str] = None, limit: int = 50):
     query: dict = {"is_published": True}
     if tag and tag != "Todos":
         query["tags"] = tag
@@ -397,7 +412,7 @@ async def create_course(payload: CourseCreateIn, authorization: Optional[str] = 
         "students": 0,
         "created_by": admin["user_id"],
         "is_published": True,
-        "created_at": datetime.now(timezone.utc),
+        "created_at": _now(),
     }
     await db.courses.insert_one(course)
     course.pop("_id", None)
@@ -443,23 +458,19 @@ async def add_lesson(course_id: str, payload: LessonCreateIn,
         "order": payload.order,
         "duration_minutes": payload.duration_minutes,
         "video_path": payload.video_path,
-        "created_at": datetime.now(timezone.utc),
+        "created_at": _now(),
     }
     await db.lessons.insert_one(lesson)
     lesson.pop("_id", None)
     return {"lesson": lesson}
 
 
-class LessonVideoIn(BaseModel):
-    video_path: str
-
 @api_router.post("/lessons/{lesson_id}/video")
 async def set_lesson_video(lesson_id: str, payload: LessonVideoIn,
-                             authorization: Optional[str] = Header(None)):
+                            authorization: Optional[str] = Header(None)):
     await require_admin(authorization)
     r = await db.lessons.update_one(
-        {"lesson_id": lesson_id},
-        {"$set": {"video_path": payload.video_path}},
+        {"lesson_id": lesson_id}, {"$set": {"video_path": payload.video_path}},
     )
     if r.matched_count == 0:
         raise HTTPException(status_code=404, detail="not_found")
@@ -498,7 +509,7 @@ async def enroll(course_id: str = Query(...), coupon_code: Optional[str] = Query
             valid_until = coupon["valid_until"]
             if valid_until.tzinfo is None:
                 valid_until = valid_until.replace(tzinfo=timezone.utc)
-            if valid_until >= datetime.now(timezone.utc):
+            if valid_until >= _now():
                 price_paid = max(0.0, round(price_paid * (1 - coupon["discount_percent"] / 100.0), 2))
                 applied_coupon = coupon["code"]
 
@@ -510,7 +521,7 @@ async def enroll(course_id: str = Query(...), coupon_code: Optional[str] = Query
         "completed_lessons": [],
         "price_paid": price_paid,
         "coupon_code": applied_coupon,
-        "enrolled_at": datetime.now(timezone.utc),
+        "enrolled_at": _now(),
     }
     await db.enrollments.insert_one(enr)
     await db.courses.update_one({"course_id": course_id}, {"$inc": {"students": 1}})
@@ -570,24 +581,7 @@ async def mark_progress(lesson_id: str, payload: LessonProgressIn,
     return {"progress": progress, "completed_lessons": list(completed)}
 
 
-# ---------- Admin utilities ----------
-@api_router.post("/admin/promote")
-async def promote_self(authorization: Optional[str] = Header(None)):
-    """Emergency route: promotes current user to admin only if there are no admins yet."""
-    user = await get_current_user(authorization)
-    any_admin = await db.users.find_one({"is_admin": True}, {"_id": 0})
-    if any_admin and any_admin["user_id"] != user["user_id"]:
-        raise HTTPException(status_code=403, detail="admin_exists")
-    await db.users.update_one({"user_id": user["user_id"]}, {"$set": {"is_admin": True}})
-    return {"ok": True}
-
-
 # ---------- Coupons ----------
-class CouponCreateIn(BaseModel):
-    code: str
-    discount_percent: float
-    valid_days: int = 30
-
 @api_router.post("/admin/coupons")
 async def create_coupon(payload: CouponCreateIn, authorization: Optional[str] = Header(None)):
     await require_admin(authorization)
@@ -602,9 +596,9 @@ async def create_coupon(payload: CouponCreateIn, authorization: Optional[str] = 
     doc = {
         "code": code,
         "discount_percent": float(payload.discount_percent),
-        "valid_until": datetime.now(timezone.utc) + timedelta(days=max(1, payload.valid_days)),
+        "valid_until": _now() + timedelta(days=max(1, payload.valid_days)),
         "active": True,
-        "created_at": datetime.now(timezone.utc),
+        "created_at": _now(),
     }
     await db.coupons.insert_one(doc)
     doc.pop("_id", None)
@@ -627,10 +621,6 @@ async def delete_coupon(code: str, authorization: Optional[str] = Header(None)):
     return {"ok": True}
 
 
-class CouponValidateIn(BaseModel):
-    code: str
-    course_id: str
-
 @api_router.post("/coupons/validate")
 async def validate_coupon(payload: CouponValidateIn):
     coupon = await db.coupons.find_one({"code": payload.code.strip().upper()}, {"_id": 0})
@@ -639,7 +629,7 @@ async def validate_coupon(payload: CouponValidateIn):
     valid_until = coupon["valid_until"]
     if valid_until.tzinfo is None:
         valid_until = valid_until.replace(tzinfo=timezone.utc)
-    if valid_until < datetime.now(timezone.utc):
+    if valid_until < _now():
         raise HTTPException(status_code=400, detail="expired_coupon")
     course = await db.courses.find_one({"course_id": payload.course_id}, {"_id": 0})
     if not course:
@@ -647,12 +637,8 @@ async def validate_coupon(payload: CouponValidateIn):
     original = float(course.get("price", 0))
     discount_amount = round(original * (coupon["discount_percent"] / 100.0), 2)
     final_price = max(0.0, round(original - discount_amount, 2))
-    return {
-        "coupon": coupon,
-        "original_price": original,
-        "discount_amount": discount_amount,
-        "final_price": final_price,
-    }
+    return {"coupon": coupon, "original_price": original,
+            "discount_amount": discount_amount, "final_price": final_price}
 
 
 # ---------- Certificate ----------
@@ -662,54 +648,40 @@ def _render_certificate_pdf(student_name: str, course_title: str,
     buf = io.BytesIO()
     page_w, page_h = landscape(A4)
     c = pdf_canvas.Canvas(buf, pagesize=landscape(A4))
-
-    # Background
     c.setFillColor(HexColor("#0D0D12"))
     c.rect(0, 0, page_w, page_h, stroke=0, fill=1)
-    # Ornamental orange border
     c.setStrokeColor(HexColor("#FF6B35"))
     c.setLineWidth(3)
     c.rect(15 * mm, 15 * mm, page_w - 30 * mm, page_h - 30 * mm, stroke=1, fill=0)
-    # Purple inner border
     c.setStrokeColor(HexColor("#9D4EDD"))
     c.setLineWidth(1)
     c.rect(20 * mm, 20 * mm, page_w - 40 * mm, page_h - 40 * mm, stroke=1, fill=0)
-
-    # Title
     c.setFillColor(HexColor("#FF6B35"))
     c.setFont("Helvetica-Bold", 12)
     c.drawCentredString(page_w / 2, page_h - 40 * mm, "LUMINA LEARN")
     c.setFillColor(HexColor("#F8F8F8"))
     c.setFont("Helvetica-Bold", 32)
     c.drawCentredString(page_w / 2, page_h - 60 * mm, "Certificado de Conclusão")
-
     c.setFillColor(HexColor("#A1A1AA"))
     c.setFont("Helvetica", 14)
     c.drawCentredString(page_w / 2, page_h - 78 * mm, "Certificamos que")
-
     c.setFillColor(HexColor("#F8F8F8"))
     c.setFont("Helvetica-Bold", 28)
     c.drawCentredString(page_w / 2, page_h - 100 * mm, student_name)
-
     c.setFillColor(HexColor("#A1A1AA"))
     c.setFont("Helvetica", 14)
     c.drawCentredString(page_w / 2, page_h - 118 * mm, "concluiu com êxito o curso")
-
     c.setFillColor(HexColor("#9D4EDD"))
     c.setFont("Helvetica-Bold", 22)
     c.drawCentredString(page_w / 2, page_h - 138 * mm, course_title)
-
     c.setFillColor(HexColor("#C2C2CC"))
     c.setFont("Helvetica", 11)
-    date_str = issued_at.strftime("%d/%m/%Y")
-    c.drawCentredString(page_w / 2, page_h - 170 * mm, f"Emitido em {date_str}")
+    c.drawCentredString(page_w / 2, page_h - 170 * mm, f"Emitido em {issued_at.strftime('%d/%m/%Y')}")
     if instructor_name:
         c.drawCentredString(page_w / 2, page_h - 178 * mm, f"Instrutor: {instructor_name}")
-
     c.setFillColor(HexColor("#4B4B63"))
     c.setFont("Helvetica", 8)
     c.drawCentredString(page_w / 2, 22 * mm, f"ID de verificação: {cert_id}")
-
     c.showPage()
     c.save()
     return buf.getvalue()
@@ -728,9 +700,8 @@ async def get_certificate(course_id: str, authorization: Optional[str] = Header(
     course = await db.courses.find_one({"course_id": course_id}, {"_id": 0})
     if not course:
         raise HTTPException(status_code=404, detail="course_not_found")
-
     cert_id = enr.get("certificate_id") or f"cert_{uuid.uuid4().hex[:12]}"
-    issued_at = enr.get("certificate_issued_at") or datetime.now(timezone.utc)
+    issued_at = enr.get("certificate_issued_at") or _now()
     if not enr.get("certificate_id"):
         await db.enrollments.update_one(
             {"enrollment_id": enr["enrollment_id"]},
@@ -738,111 +709,48 @@ async def get_certificate(course_id: str, authorization: Optional[str] = Header(
         )
     if issued_at.tzinfo is None:
         issued_at = issued_at.replace(tzinfo=timezone.utc)
-
     pdf_bytes = await run_in_threadpool(
-        _render_certificate_pdf,
-        user["name"],
-        course["title"],
-        course.get("instructor_name", ""),
-        issued_at,
-        cert_id,
+        _render_certificate_pdf, user["name"], course["title"],
+        course.get("instructor_name", ""), issued_at, cert_id,
     )
     filename = f"certificado-{course['course_id']}.pdf"
-    return Response(
-        content=pdf_bytes,
-        media_type="application/pdf",
-        headers={"Content-Disposition": f'inline; filename="{filename}"'},
-    )
+    return Response(content=pdf_bytes, media_type="application/pdf",
+                    headers={"Content-Disposition": f'inline; filename="{filename}"'})
 
 
 # ---------- Seed ----------
 SEED_COURSES = [
-    {
-        "title": "React Native do Zero ao Avançado",
-        "subtitle": "Construa apps mobile profissionais com Expo",
-        "description": "Aprenda a construir aplicativos móveis modernos com React Native e Expo. Do básico ao deploy nas lojas.",
-        "instructor_name": "Ana Souza",
-        "instructor_avatar": "https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=200",
-        "thumbnail_path": None,
-        "thumbnail_url": "https://images.unsplash.com/photo-1607799279861-4dd421887fb3?w=800",
-        "price": 197.00,
-        "tags": ["Programação", "Mobile"],
-        "level": "iniciante",
-        "rating": 4.9,
-        "students": 1240,
-    },
-    {
-        "title": "UI/UX Design para Mobile",
-        "subtitle": "Design de interfaces modernas",
-        "description": "Descubra o processo completo de design de produtos digitais mobile-first.",
-        "instructor_name": "Carlos Mendes",
-        "instructor_avatar": "https://images.unsplash.com/photo-1587397845856-e6cf49176c70?w=200",
-        "thumbnail_path": None,
-        "thumbnail_url": "https://images.unsplash.com/photo-1586717799252-bd134ad00e26?w=800",
-        "price": 149.00,
-        "tags": ["Design"],
-        "level": "intermediário",
-        "rating": 4.8,
-        "students": 890,
-    },
-    {
-        "title": "Marketing Digital Estratégico",
-        "subtitle": "Da estratégia ao ROI",
-        "description": "Aprenda a criar campanhas de marketing digital que convertem.",
-        "instructor_name": "Beatriz Lima",
-        "instructor_avatar": "https://images.unsplash.com/photo-1544005313-94ddf0286df2?w=200",
-        "thumbnail_path": None,
-        "thumbnail_url": "https://images.unsplash.com/photo-1460925895917-afdab827c52f?w=800",
-        "price": 129.00,
-        "tags": ["Marketing", "Negócios"],
-        "level": "iniciante",
-        "rating": 4.7,
-        "students": 2100,
-    },
-    {
-        "title": "Python para Ciência de Dados",
-        "subtitle": "Domine pandas, numpy e machine learning",
-        "description": "Aprenda ciência de dados com Python do zero.",
-        "instructor_name": "Pedro Alves",
-        "instructor_avatar": "https://images.unsplash.com/photo-1500648767791-00dcc994a43e?w=200",
-        "thumbnail_path": None,
-        "thumbnail_url": "https://images.unsplash.com/photo-1526379095098-d400fd0bf935?w=800",
-        "price": 219.00,
-        "tags": ["Programação", "Dados"],
-        "level": "avançado",
-        "rating": 4.9,
-        "students": 1560,
-    },
-    {
-        "title": "Fotografia Mobile Profissional",
-        "subtitle": "Fotos incríveis com seu celular",
-        "description": "Aprenda técnicas de composição, iluminação e edição para mobile.",
-        "instructor_name": "Julia Ramos",
-        "instructor_avatar": "https://images.unsplash.com/photo-1544723795-3fb6469f5b39?w=200",
-        "thumbnail_path": None,
-        "thumbnail_url": "https://images.unsplash.com/photo-1502920917128-1aa500764cbd?w=800",
-        "price": 99.00,
-        "tags": ["Fotografia", "Criativo"],
-        "level": "iniciante",
-        "rating": 4.6,
-        "students": 720,
-    },
-    {
-        "title": "Finanças Pessoais Inteligentes",
-        "subtitle": "Organize sua vida financeira",
-        "description": "Curso prático para investir, poupar e prosperar.",
-        "instructor_name": "Rafael Costa",
-        "instructor_avatar": "https://images.unsplash.com/photo-1519085360753-af0119f7cbe7?w=200",
-        "thumbnail_path": None,
-        "thumbnail_url": "https://images.unsplash.com/photo-1554224155-6726b3ff858f?w=800",
-        "price": 89.00,
-        "tags": ["Finanças", "Negócios"],
-        "level": "iniciante",
-        "rating": 4.8,
-        "students": 3400,
-    },
+    {"title": "React Native do Zero ao Avançado", "subtitle": "Construa apps mobile profissionais com Expo",
+     "description": "Aprenda a construir aplicativos móveis modernos com React Native e Expo. Do básico ao deploy nas lojas.",
+     "instructor_name": "Ana Souza", "instructor_avatar": "https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=200",
+     "thumbnail_url": "https://images.unsplash.com/photo-1607799279861-4dd421887fb3?w=800",
+     "price": 197.00, "tags": ["Programação", "Mobile"], "level": "iniciante", "rating": 4.9, "students": 1240},
+    {"title": "UI/UX Design para Mobile", "subtitle": "Design de interfaces modernas",
+     "description": "Descubra o processo completo de design de produtos digitais mobile-first.",
+     "instructor_name": "Carlos Mendes", "instructor_avatar": "https://images.unsplash.com/photo-1587397845856-e6cf49176c70?w=200",
+     "thumbnail_url": "https://images.unsplash.com/photo-1586717799252-bd134ad00e26?w=800",
+     "price": 149.00, "tags": ["Design"], "level": "intermediário", "rating": 4.8, "students": 890},
+    {"title": "Marketing Digital Estratégico", "subtitle": "Da estratégia ao ROI",
+     "description": "Aprenda a criar campanhas de marketing digital que convertem.",
+     "instructor_name": "Beatriz Lima", "instructor_avatar": "https://images.unsplash.com/photo-1544005313-94ddf0286df2?w=200",
+     "thumbnail_url": "https://images.unsplash.com/photo-1460925895917-afdab827c52f?w=800",
+     "price": 129.00, "tags": ["Marketing", "Negócios"], "level": "iniciante", "rating": 4.7, "students": 2100},
+    {"title": "Python para Ciência de Dados", "subtitle": "Domine pandas, numpy e machine learning",
+     "description": "Aprenda ciência de dados com Python do zero.",
+     "instructor_name": "Pedro Alves", "instructor_avatar": "https://images.unsplash.com/photo-1500648767791-00dcc994a43e?w=200",
+     "thumbnail_url": "https://images.unsplash.com/photo-1526379095098-d400fd0bf935?w=800",
+     "price": 219.00, "tags": ["Programação", "Dados"], "level": "avançado", "rating": 4.9, "students": 1560},
+    {"title": "Fotografia Mobile Profissional", "subtitle": "Fotos incríveis com seu celular",
+     "description": "Aprenda técnicas de composição, iluminação e edição para mobile.",
+     "instructor_name": "Julia Ramos", "instructor_avatar": "https://images.unsplash.com/photo-1544723795-3fb6469f5b39?w=200",
+     "thumbnail_url": "https://images.unsplash.com/photo-1502920917128-1aa500764cbd?w=800",
+     "price": 99.00, "tags": ["Fotografia", "Criativo"], "level": "iniciante", "rating": 4.6, "students": 720},
+    {"title": "Finanças Pessoais Inteligentes", "subtitle": "Organize sua vida financeira",
+     "description": "Curso prático para investir, poupar e prosperar.",
+     "instructor_name": "Rafael Costa", "instructor_avatar": "https://images.unsplash.com/photo-1519085360753-af0119f7cbe7?w=200",
+     "thumbnail_url": "https://images.unsplash.com/photo-1554224155-6726b3ff858f?w=800",
+     "price": 89.00, "tags": ["Finanças", "Negócios"], "level": "iniciante", "rating": 4.8, "students": 3400},
 ]
-
 SEED_LESSONS = [
     {"title": "Boas-vindas ao curso", "description": "Apresentação e visão geral", "duration_minutes": 5},
     {"title": "Configurando o ambiente", "description": "Instalação e primeiros passos", "duration_minutes": 12},
@@ -855,12 +763,6 @@ SEED_LESSONS = [
 
 @app.on_event("startup")
 async def on_startup():
-    try:
-        await run_in_threadpool(init_storage)
-        logger.info("Object storage initialized")
-    except Exception as e:
-        logger.warning(f"Object storage init failed (will retry lazily): {e}")
-
     await db.users.create_index("email", unique=True)
     await db.users.create_index("user_id", unique=True)
     await db.user_sessions.create_index("session_token", unique=True)
@@ -875,47 +777,34 @@ async def on_startup():
         for s in SEED_COURSES:
             cid = f"course_{uuid.uuid4().hex[:12]}"
             await db.courses.insert_one({
-                "course_id": cid,
-                "title": s["title"],
-                "subtitle": s["subtitle"],
-                "description": s["description"],
-                "instructor_name": s["instructor_name"],
-                "instructor_avatar": s["instructor_avatar"],
-                "thumbnail_path": None,
-                "thumbnail_url": s["thumbnail_url"],
-                "price": s["price"],
-                "tags": s["tags"],
-                "level": s["level"],
-                "rating": s["rating"],
-                "students": s["students"],
-                "created_by": None,
-                "is_published": True,
-                "created_at": datetime.now(timezone.utc),
+                "course_id": cid, "title": s["title"], "subtitle": s["subtitle"],
+                "description": s["description"], "instructor_name": s["instructor_name"],
+                "instructor_avatar": s["instructor_avatar"], "thumbnail_path": None,
+                "thumbnail_url": s["thumbnail_url"], "price": s["price"],
+                "tags": s["tags"], "level": s["level"], "rating": s["rating"],
+                "students": s["students"], "created_by": None,
+                "is_published": True, "created_at": _now(),
             })
             for i, l in enumerate(SEED_LESSONS):
                 await db.lessons.insert_one({
                     "lesson_id": f"lesson_{uuid.uuid4().hex[:12]}",
-                    "course_id": cid,
-                    "title": l["title"],
-                    "description": l["description"],
-                    "order": i + 1,
-                    "duration_minutes": l["duration_minutes"],
-                    "video_path": None,
-                    "created_at": datetime.now(timezone.utc),
+                    "course_id": cid, "title": l["title"], "description": l["description"],
+                    "order": i + 1, "duration_minutes": l["duration_minutes"],
+                    "video_path": None, "created_at": _now(),
                 })
 
 
 app.include_router(api_router)
 
+cors_env = os.getenv("CORS_ORIGINS", "*")
+cors_origins = [o.strip() for o in cors_env.split(",")] if cors_env != "*" else ["*"]
 app.add_middleware(
     CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=["*"],
+    allow_origins=cors_origins,
+    allow_credentials=(cors_env != "*"),
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-logger = logging.getLogger(__name__)
 
 
 @app.on_event("shutdown")
