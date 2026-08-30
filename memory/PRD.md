@@ -14,6 +14,8 @@ A Portuguese-language mobile course marketplace (Udemy/Hotmart style) built with
 - Simulated enrollment (no payment), student progress tracking per lesson.
 - Video player using `expo-video` for MP4 lesson videos served through backend proxy.
 - Admin panel: create course (with thumbnail upload), add lessons, upload MP4 per lesson, delete course/lesson.
+- **Certificado em PDF (reportlab)**: gerado automaticamente quando o aluno atinge 100% de progresso; download com nome do aluno, curso, instrutor, data e ID de verificação. Botão "Baixar certificado" aparece na Biblioteca e no rodapé do curso.
+- **Cupons de desconto**: admin cria cupons (código, % de desconto, dias de validade) em `/admin/coupons`. Alunos aplicam o cupom no detalhe do curso antes de se matricular; o preço com desconto é validado no backend e persistido na matrícula.
 - 6 seeded courses with 6 lessons each (Programação, Design, Marketing, Dados, Fotografia, Finanças).
 
 ## Tech Stack

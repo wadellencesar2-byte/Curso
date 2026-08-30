@@ -185,3 +185,66 @@ class TestProtectedEndpoints:
     def test_admin_promote_without_token_401(self, s):
         r = requests.post(f"{API}/admin/promote", timeout=30)
         assert r.status_code == 401
+
+
+
+# ---------- Iteration 2: Coupons ----------
+class TestCoupons:
+    def test_admin_coupons_create_without_token_401(self, s):
+        r = requests.post(
+            f"{API}/admin/coupons",
+            json={"code": "TEST_NOAUTH", "discount_percent": 10, "valid_days": 5},
+            timeout=30,
+        )
+        assert r.status_code in (401, 403), r.text
+
+    def test_admin_coupons_list_without_token_401(self, s):
+        r = requests.get(f"{API}/admin/coupons", timeout=30)
+        assert r.status_code in (401, 403), r.text
+
+    def test_admin_coupons_delete_without_token_401(self, s):
+        r = requests.delete(f"{API}/admin/coupons/SOMECODE", timeout=30)
+        assert r.status_code in (401, 403), r.text
+
+    def test_admin_coupons_create_with_bad_token_401(self, s):
+        r = requests.post(
+            f"{API}/admin/coupons",
+            headers={"Authorization": "Bearer bogus"},
+            json={"code": "TEST_BAD", "discount_percent": 10, "valid_days": 5},
+            timeout=30,
+        )
+        assert r.status_code in (401, 403), r.text
+
+    def test_validate_coupon_is_public_no_auth_needed(self, s):
+        # Must NOT return 401/403 (public endpoint). Unknown code → 404 invalid_coupon.
+        r = requests.post(
+            f"{API}/coupons/validate",
+            json={"code": "DEFINITELY_NOT_A_REAL_CODE_ZZZ", "course_id": "any"},
+            timeout=30,
+        )
+        assert r.status_code not in (401, 403), (
+            f"validate must be public, got {r.status_code}: {r.text}"
+        )
+        assert r.status_code == 404, f"Expected 404 for unknown coupon, got {r.status_code}: {r.text}"
+        body = r.json()
+        # FastAPI wraps HTTPException detail
+        assert body.get("detail") == "invalid_coupon", body
+
+    def test_validate_coupon_missing_body_returns_422(self, s):
+        r = requests.post(f"{API}/coupons/validate", json={}, timeout=30)
+        assert r.status_code == 422, r.text
+
+
+# ---------- Iteration 2: Certificate ----------
+class TestCertificate:
+    def test_certificate_without_token_401(self, s):
+        r = requests.get(f"{API}/courses/any_course_id/certificate", timeout=30)
+        assert r.status_code == 401, r.text
+
+    def test_certificate_with_bad_token_401(self, s):
+        r = requests.get(
+            f"{API}/courses/any_course_id/certificate",
+            headers={"Authorization": "Bearer bogus_token"},
+            timeout=30,
+        )
+        assert r.status_code == 401, r.text

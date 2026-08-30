@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator, Platform } from "react-native";
+import { View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator, Platform, TextInput } from "react-native";
 import { Image } from "expo-image";
 import { LinearGradient } from "expo-linear-gradient";
 import { Ionicons } from "@expo/vector-icons";
@@ -9,6 +9,7 @@ import * as Haptics from "expo-haptics";
 import { apiFetch } from "@/src/api/client";
 import { colors, radius, spacing } from "@/src/theme";
 import { thumbUri } from "@/src/components/CourseCard";
+import { openCertificate } from "@/src/utils/certificate";
 
 export default function CourseDetail() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -20,6 +21,12 @@ export default function CourseDetail() {
   const [tab, setTab] = useState<"overview" | "lessons">("overview");
   const [loading, setLoading] = useState(true);
   const [enrolling, setEnrolling] = useState(false);
+
+  const [couponInput, setCouponInput] = useState("");
+  const [couponMsg, setCouponMsg] = useState<string | null>(null);
+  const [couponInfo, setCouponInfo] = useState<{ code: string; final_price: number; discount_amount: number } | null>(null);
+  const [couponBusy, setCouponBusy] = useState(false);
+  const [certBusy, setCertBusy] = useState(false);
 
   const load = useCallback(async () => {
     const [c, e] = await Promise.all([
@@ -36,11 +43,33 @@ export default function CourseDetail() {
     })();
   }, [load]);
 
+  const applyCoupon = async () => {
+    const code = couponInput.trim().toUpperCase();
+    if (!code) return;
+    setCouponBusy(true);
+    setCouponMsg(null);
+    try {
+      const r = await apiFetch("/api/coupons/validate", {
+        method: "POST",
+        body: JSON.stringify({ code, course_id: id }),
+        auth: false,
+      });
+      setCouponInfo({ code, final_price: r.final_price, discount_amount: r.discount_amount });
+      setCouponMsg(`Cupom aplicado! Economia de R$ ${r.discount_amount.toFixed(2)}`);
+    } catch (e: any) {
+      setCouponInfo(null);
+      const msg = e?.data?.detail === "expired_coupon" ? "Cupom expirado" : "Cupom inválido";
+      setCouponMsg(msg);
+    } finally { setCouponBusy(false); }
+  };
+
   const enroll = async () => {
     if (enrolling) return;
     setEnrolling(true);
     try {
-      await apiFetch(`/api/enrollments?course_id=${id}`, { method: "POST" });
+      const params = new URLSearchParams({ course_id: id as string });
+      if (couponInfo?.code) params.set("coupon_code", couponInfo.code);
+      await apiFetch(`/api/enrollments?${params.toString()}`, { method: "POST" });
       if (Platform.OS !== "web") await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       await load();
     } catch (e: any) {
@@ -52,6 +81,16 @@ export default function CourseDetail() {
     router.push(`/lesson/${lessonId}?courseId=${id}` as any);
   };
 
+  const downloadCertificate = async () => {
+    if (certBusy) return;
+    setCertBusy(true);
+    try {
+      await openCertificate(id as string);
+    } catch (e: any) {
+      console.warn(e?.message);
+    } finally { setCertBusy(false); }
+  };
+
   if (loading || !course) {
     return (
       <View style={styles.center}><ActivityIndicator color={colors.brandPrimary} /></View>
@@ -59,6 +98,9 @@ export default function CourseDetail() {
   }
 
   const completed: string[] = enrollment?.completed_lessons ?? [];
+  const progress = enrollment?.progress ?? 0;
+  const isCompleted = progress >= 1.0;
+  const displayPrice = couponInfo ? couponInfo.final_price : course.price;
 
   return (
     <View style={styles.root} testID="course-detail-screen">
@@ -134,6 +176,37 @@ export default function CourseDetail() {
                   <Text style={styles.instrSub}>Instrutor</Text>
                 </View>
               </View>
+              {!enrollment && course.price > 0 ? (
+                <View style={styles.couponBox}>
+                  <Text style={styles.section}>Tem um cupom?</Text>
+                  <View style={styles.couponRow}>
+                    <TextInput
+                      value={couponInput}
+                      onChangeText={(t) => setCouponInput(t.toUpperCase())}
+                      placeholder="Digite o código"
+                      placeholderTextColor={colors.onSurfaceSecondary}
+                      autoCapitalize="characters"
+                      style={styles.couponInput}
+                      testID="coupon-input"
+                    />
+                    <Pressable
+                      onPress={applyCoupon}
+                      disabled={couponBusy || !couponInput.trim()}
+                      style={styles.couponBtn}
+                      testID="coupon-apply-btn"
+                    >
+                      {couponBusy ? <ActivityIndicator color="#FFF" size="small" /> : (
+                        <Text style={styles.couponBtnText}>Aplicar</Text>
+                      )}
+                    </Pressable>
+                  </View>
+                  {couponMsg ? (
+                    <Text style={[styles.couponMsg, couponInfo ? { color: colors.success } : { color: colors.error }]}>
+                      {couponMsg}
+                    </Text>
+                  ) : null}
+                </View>
+              ) : null}
             </View>
           ) : (
             <View style={{ marginTop: spacing.md }}>
@@ -176,28 +249,62 @@ export default function CourseDetail() {
 
       {/* Sticky CTA */}
       <View style={[styles.ctaBar, { paddingBottom: insets.bottom + spacing.md }]}>
-        <View style={{ flex: 1 }}>
-          <Text style={styles.priceLabel}>{course.price > 0 ? "Investimento" : "Grátis"}</Text>
-          {course.price > 0 ? <Text style={styles.price}>R$ {course.price.toFixed(2)}</Text> : null}
-        </View>
         {enrollment ? (
-          <Pressable
-            style={styles.ctaBtn}
-            onPress={() => course.lessons?.[0] && openLesson(course.lessons[0].lesson_id)}
-            testID="continue-btn"
-          >
-            <Ionicons name="play" size={18} color={colors.onBrandPrimary} />
-            <Text style={styles.ctaText}>Continuar</Text>
-          </Pressable>
-        ) : (
-          <Pressable style={styles.ctaBtn} onPress={enroll} disabled={enrolling} testID="enroll-btn">
-            {enrolling ? <ActivityIndicator color={colors.onBrandPrimary} /> : (
-              <>
-                <Ionicons name="flash" size={18} color={colors.onBrandPrimary} />
-                <Text style={styles.ctaText}>Matricular-se</Text>
-              </>
+          <>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.priceLabel}>Progresso</Text>
+              <View style={styles.progressWrap}>
+                <View style={styles.progressBg}>
+                  <View style={[styles.progressFill, { width: `${Math.round(progress * 100)}%` }]} />
+                </View>
+                <Text style={styles.progressPct}>{Math.round(progress * 100)}%</Text>
+              </View>
+            </View>
+            {isCompleted ? (
+              <Pressable
+                style={[styles.ctaBtn, { backgroundColor: colors.brandSecondary }]}
+                onPress={downloadCertificate}
+                disabled={certBusy}
+                testID="certificate-btn"
+              >
+                {certBusy ? <ActivityIndicator color="#FFF" /> : (
+                  <>
+                    <Ionicons name="ribbon" size={18} color="#FFF" />
+                    <Text style={styles.ctaText}>Certificado</Text>
+                  </>
+                )}
+              </Pressable>
+            ) : (
+              <Pressable
+                style={styles.ctaBtn}
+                onPress={() => course.lessons?.[0] && openLesson(course.lessons[0].lesson_id)}
+                testID="continue-btn"
+              >
+                <Ionicons name="play" size={18} color={colors.onBrandPrimary} />
+                <Text style={styles.ctaText}>Continuar</Text>
+              </Pressable>
             )}
-          </Pressable>
+          </>
+        ) : (
+          <>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.priceLabel}>{course.price > 0 ? "Investimento" : "Grátis"}</Text>
+              {course.price > 0 ? (
+                <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
+                  <Text style={styles.price}>R$ {displayPrice.toFixed(2)}</Text>
+                  {couponInfo ? <Text style={styles.priceOld}>R$ {course.price.toFixed(2)}</Text> : null}
+                </View>
+              ) : null}
+            </View>
+            <Pressable style={styles.ctaBtn} onPress={enroll} disabled={enrolling} testID="enroll-btn">
+              {enrolling ? <ActivityIndicator color={colors.onBrandPrimary} /> : (
+                <>
+                  <Ionicons name="flash" size={18} color={colors.onBrandPrimary} />
+                  <Text style={styles.ctaText}>Matricular-se</Text>
+                </>
+              )}
+            </Pressable>
+          </>
         )}
       </View>
     </View>
@@ -234,6 +341,17 @@ const styles = StyleSheet.create({
   ctaBar: { position: "absolute", bottom: 0, left: 0, right: 0, flexDirection: "row", alignItems: "center", gap: spacing.md, backgroundColor: colors.surfaceSecondary, borderTopWidth: 1, borderTopColor: colors.border, paddingHorizontal: spacing.xl, paddingTop: spacing.md },
   priceLabel: { color: colors.onSurfaceSecondary, fontSize: 12 },
   price: { color: colors.brandPrimary, fontSize: 20, fontWeight: "800" },
+  priceOld: { color: colors.onSurfaceSecondary, fontSize: 13, textDecorationLine: "line-through" },
+  progressWrap: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginTop: 4 },
+  progressBg: { flex: 1, height: 6, backgroundColor: colors.surfaceTertiary, borderRadius: 3, overflow: "hidden" },
+  progressFill: { height: "100%", backgroundColor: colors.brandSecondary, borderRadius: 3 },
+  progressPct: { color: colors.onSurface, fontSize: 12, fontWeight: "700", minWidth: 32, textAlign: "right" },
+  couponBox: { backgroundColor: colors.surfaceSecondary, borderRadius: radius.md, padding: spacing.md, marginTop: spacing.lg, borderWidth: 1, borderColor: colors.border },
+  couponRow: { flexDirection: "row", gap: spacing.sm, alignItems: "center" },
+  couponInput: { flex: 1, backgroundColor: colors.surfaceTertiary, borderRadius: radius.md, paddingHorizontal: spacing.md, paddingVertical: 10, color: colors.onSurface, fontSize: 14 },
+  couponBtn: { backgroundColor: colors.brandSecondary, paddingHorizontal: spacing.lg, paddingVertical: 12, borderRadius: radius.md },
+  couponBtnText: { color: "#FFF", fontWeight: "700" },
+  couponMsg: { marginTop: spacing.sm, fontSize: 13, fontWeight: "600" },
   ctaBtn: { flexDirection: "row", gap: spacing.sm, alignItems: "center", backgroundColor: colors.brandPrimary, paddingHorizontal: spacing.xl, paddingVertical: 14, borderRadius: radius.pill },
   ctaText: { color: colors.onBrandPrimary, fontWeight: "800" },
 });

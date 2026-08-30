@@ -7,6 +7,7 @@ import { useRouter } from "expo-router";
 import { apiFetch } from "@/src/api/client";
 import { colors, radius, spacing } from "@/src/theme";
 import { thumbUri } from "@/src/components/CourseCard";
+import { openCertificate } from "@/src/utils/certificate";
 
 type EnrolledItem = {
   enrollment_id: string;
@@ -64,26 +65,41 @@ export default function LibraryScreen() {
             </Pressable>
           </View>
         ) : (
-          items.map((it) => (
-            <Pressable
-              key={it.enrollment_id}
-              onPress={() => router.push(`/course/${it.course_id}` as any)}
-              style={styles.card}
-              testID={`enrolled-${it.course_id}`}
-            >
-              <Image source={{ uri: thumbUri(it.course) }} style={styles.thumb} contentFit="cover" />
-              <View style={{ flex: 1 }}>
-                <Text style={styles.cardTitle} numberOfLines={2}>{it.course.title}</Text>
-                <Text style={styles.cardInstr}>{it.course.instructor_name}</Text>
-                <View style={styles.progressWrap}>
-                  <View style={styles.progressBg}>
-                    <View style={[styles.progressFill, { width: `${Math.round((it.progress || 0) * 100)}%` }]} />
+          items.map((it) => {
+            const pct = Math.round((it.progress || 0) * 100);
+            const done = pct >= 100;
+            return (
+              <View key={it.enrollment_id} style={styles.card}>
+                <Pressable
+                  onPress={() => router.push(`/course/${it.course_id}` as any)}
+                  style={{ flexDirection: "row", gap: spacing.md, flex: 1 }}
+                  testID={`enrolled-${it.course_id}`}
+                >
+                  <Image source={{ uri: thumbUri(it.course) }} style={styles.thumb} contentFit="cover" />
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.cardTitle} numberOfLines={2}>{it.course.title}</Text>
+                    <Text style={styles.cardInstr}>{it.course.instructor_name}</Text>
+                    <View style={styles.progressWrap}>
+                      <View style={styles.progressBg}>
+                        <View style={[styles.progressFill, { width: `${pct}%` }]} />
+                      </View>
+                      <Text style={styles.progressText}>{pct}%</Text>
+                    </View>
+                    {done ? (
+                      <Pressable
+                        onPress={() => openCertificate(it.course_id).catch(() => {})}
+                        style={styles.certBtn}
+                        testID={`certificate-btn-${it.course_id}`}
+                      >
+                        <Ionicons name="ribbon" size={14} color="#FFF" />
+                        <Text style={styles.certBtnText}>Baixar certificado</Text>
+                      </Pressable>
+                    ) : null}
                   </View>
-                  <Text style={styles.progressText}>{Math.round((it.progress || 0) * 100)}%</Text>
-                </View>
+                </Pressable>
               </View>
-            </Pressable>
-          ))
+            );
+          })
         )}
       </ScrollView>
     </View>
@@ -102,6 +118,8 @@ const styles = StyleSheet.create({
   progressBg: { flex: 1, height: 6, backgroundColor: colors.surfaceTertiary, borderRadius: 3, overflow: "hidden" },
   progressFill: { height: "100%", backgroundColor: colors.brandSecondary, borderRadius: 3 },
   progressText: { color: colors.onSurfaceSecondary, fontSize: 12, minWidth: 32, textAlign: "right" },
+  certBtn: { flexDirection: "row", alignItems: "center", gap: 6, alignSelf: "flex-start", backgroundColor: colors.brandSecondary, paddingHorizontal: 12, paddingVertical: 8, borderRadius: radius.pill, marginTop: spacing.sm },
+  certBtnText: { color: "#FFF", fontSize: 12, fontWeight: "700" },
   emptyBox: { alignItems: "center", marginTop: spacing.xxl, gap: spacing.sm },
   emptyTitle: { color: colors.onSurface, fontSize: 18, fontWeight: "800" },
   emptyText: { color: colors.onSurfaceSecondary, textAlign: "center", paddingHorizontal: spacing.xl },

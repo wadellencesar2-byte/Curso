@@ -1,10 +1,11 @@
 from fastapi import FastAPI, APIRouter, HTTPException, Header, UploadFile, File, Form, Query, Request
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from fastapi.concurrency import run_in_threadpool
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 import os
+import io
 import logging
 import uuid
 import secrets
@@ -14,6 +15,10 @@ from typing import List, Optional
 from datetime import datetime, timezone, timedelta
 import httpx
 import requests
+from reportlab.lib.pagesizes import landscape, A4
+from reportlab.lib.colors import HexColor
+from reportlab.pdfgen import canvas as pdf_canvas
+from reportlab.lib.units import mm
 
 logging.basicConfig(level=logging.INFO,
                     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
@@ -473,7 +478,8 @@ async def delete_lesson(lesson_id: str, authorization: Optional[str] = Header(No
 
 # ---------- Enrollments ----------
 @api_router.post("/enrollments")
-async def enroll(course_id: str = Query(...), authorization: Optional[str] = Header(None)):
+async def enroll(course_id: str = Query(...), coupon_code: Optional[str] = Query(None),
+                  authorization: Optional[str] = Header(None)):
     user = await get_current_user(authorization)
     course = await db.courses.find_one({"course_id": course_id}, {"_id": 0})
     if not course:
@@ -483,12 +489,27 @@ async def enroll(course_id: str = Query(...), authorization: Optional[str] = Hea
     )
     if existing:
         return {"enrollment": existing, "already": True}
+
+    price_paid = float(course.get("price", 0))
+    applied_coupon = None
+    if coupon_code:
+        coupon = await db.coupons.find_one({"code": coupon_code.strip().upper()}, {"_id": 0})
+        if coupon and coupon.get("active", True):
+            valid_until = coupon["valid_until"]
+            if valid_until.tzinfo is None:
+                valid_until = valid_until.replace(tzinfo=timezone.utc)
+            if valid_until >= datetime.now(timezone.utc):
+                price_paid = max(0.0, round(price_paid * (1 - coupon["discount_percent"] / 100.0), 2))
+                applied_coupon = coupon["code"]
+
     enr = {
         "enrollment_id": f"enr_{uuid.uuid4().hex[:12]}",
         "user_id": user["user_id"],
         "course_id": course_id,
         "progress": 0.0,
         "completed_lessons": [],
+        "price_paid": price_paid,
+        "coupon_code": applied_coupon,
         "enrolled_at": datetime.now(timezone.utc),
     }
     await db.enrollments.insert_one(enr)
@@ -559,6 +580,179 @@ async def promote_self(authorization: Optional[str] = Header(None)):
         raise HTTPException(status_code=403, detail="admin_exists")
     await db.users.update_one({"user_id": user["user_id"]}, {"$set": {"is_admin": True}})
     return {"ok": True}
+
+
+# ---------- Coupons ----------
+class CouponCreateIn(BaseModel):
+    code: str
+    discount_percent: float
+    valid_days: int = 30
+
+@api_router.post("/admin/coupons")
+async def create_coupon(payload: CouponCreateIn, authorization: Optional[str] = Header(None)):
+    await require_admin(authorization)
+    code = payload.code.strip().upper()
+    if not code:
+        raise HTTPException(status_code=400, detail="invalid_code")
+    if not (0 < payload.discount_percent <= 100):
+        raise HTTPException(status_code=400, detail="invalid_percent")
+    existing = await db.coupons.find_one({"code": code}, {"_id": 0})
+    if existing:
+        raise HTTPException(status_code=400, detail="coupon_exists")
+    doc = {
+        "code": code,
+        "discount_percent": float(payload.discount_percent),
+        "valid_until": datetime.now(timezone.utc) + timedelta(days=max(1, payload.valid_days)),
+        "active": True,
+        "created_at": datetime.now(timezone.utc),
+    }
+    await db.coupons.insert_one(doc)
+    doc.pop("_id", None)
+    return {"coupon": doc}
+
+
+@api_router.get("/admin/coupons")
+async def list_coupons(authorization: Optional[str] = Header(None)):
+    await require_admin(authorization)
+    coupons = await db.coupons.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
+    return {"coupons": coupons}
+
+
+@api_router.delete("/admin/coupons/{code}")
+async def delete_coupon(code: str, authorization: Optional[str] = Header(None)):
+    await require_admin(authorization)
+    r = await db.coupons.delete_one({"code": code.upper()})
+    if r.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="not_found")
+    return {"ok": True}
+
+
+class CouponValidateIn(BaseModel):
+    code: str
+    course_id: str
+
+@api_router.post("/coupons/validate")
+async def validate_coupon(payload: CouponValidateIn):
+    coupon = await db.coupons.find_one({"code": payload.code.strip().upper()}, {"_id": 0})
+    if not coupon or not coupon.get("active", True):
+        raise HTTPException(status_code=404, detail="invalid_coupon")
+    valid_until = coupon["valid_until"]
+    if valid_until.tzinfo is None:
+        valid_until = valid_until.replace(tzinfo=timezone.utc)
+    if valid_until < datetime.now(timezone.utc):
+        raise HTTPException(status_code=400, detail="expired_coupon")
+    course = await db.courses.find_one({"course_id": payload.course_id}, {"_id": 0})
+    if not course:
+        raise HTTPException(status_code=404, detail="course_not_found")
+    original = float(course.get("price", 0))
+    discount_amount = round(original * (coupon["discount_percent"] / 100.0), 2)
+    final_price = max(0.0, round(original - discount_amount, 2))
+    return {
+        "coupon": coupon,
+        "original_price": original,
+        "discount_amount": discount_amount,
+        "final_price": final_price,
+    }
+
+
+# ---------- Certificate ----------
+def _render_certificate_pdf(student_name: str, course_title: str,
+                             instructor_name: str, issued_at: datetime,
+                             cert_id: str) -> bytes:
+    buf = io.BytesIO()
+    page_w, page_h = landscape(A4)
+    c = pdf_canvas.Canvas(buf, pagesize=landscape(A4))
+
+    # Background
+    c.setFillColor(HexColor("#0D0D12"))
+    c.rect(0, 0, page_w, page_h, stroke=0, fill=1)
+    # Ornamental orange border
+    c.setStrokeColor(HexColor("#FF6B35"))
+    c.setLineWidth(3)
+    c.rect(15 * mm, 15 * mm, page_w - 30 * mm, page_h - 30 * mm, stroke=1, fill=0)
+    # Purple inner border
+    c.setStrokeColor(HexColor("#9D4EDD"))
+    c.setLineWidth(1)
+    c.rect(20 * mm, 20 * mm, page_w - 40 * mm, page_h - 40 * mm, stroke=1, fill=0)
+
+    # Title
+    c.setFillColor(HexColor("#FF6B35"))
+    c.setFont("Helvetica-Bold", 12)
+    c.drawCentredString(page_w / 2, page_h - 40 * mm, "LUMINA LEARN")
+    c.setFillColor(HexColor("#F8F8F8"))
+    c.setFont("Helvetica-Bold", 32)
+    c.drawCentredString(page_w / 2, page_h - 60 * mm, "Certificado de Conclusão")
+
+    c.setFillColor(HexColor("#A1A1AA"))
+    c.setFont("Helvetica", 14)
+    c.drawCentredString(page_w / 2, page_h - 78 * mm, "Certificamos que")
+
+    c.setFillColor(HexColor("#F8F8F8"))
+    c.setFont("Helvetica-Bold", 28)
+    c.drawCentredString(page_w / 2, page_h - 100 * mm, student_name)
+
+    c.setFillColor(HexColor("#A1A1AA"))
+    c.setFont("Helvetica", 14)
+    c.drawCentredString(page_w / 2, page_h - 118 * mm, "concluiu com êxito o curso")
+
+    c.setFillColor(HexColor("#9D4EDD"))
+    c.setFont("Helvetica-Bold", 22)
+    c.drawCentredString(page_w / 2, page_h - 138 * mm, course_title)
+
+    c.setFillColor(HexColor("#C2C2CC"))
+    c.setFont("Helvetica", 11)
+    date_str = issued_at.strftime("%d/%m/%Y")
+    c.drawCentredString(page_w / 2, page_h - 170 * mm, f"Emitido em {date_str}")
+    if instructor_name:
+        c.drawCentredString(page_w / 2, page_h - 178 * mm, f"Instrutor: {instructor_name}")
+
+    c.setFillColor(HexColor("#4B4B63"))
+    c.setFont("Helvetica", 8)
+    c.drawCentredString(page_w / 2, 22 * mm, f"ID de verificação: {cert_id}")
+
+    c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
+@api_router.get("/courses/{course_id}/certificate")
+async def get_certificate(course_id: str, authorization: Optional[str] = Header(None)):
+    user = await get_current_user(authorization)
+    enr = await db.enrollments.find_one(
+        {"user_id": user["user_id"], "course_id": course_id}, {"_id": 0}
+    )
+    if not enr:
+        raise HTTPException(status_code=403, detail="not_enrolled")
+    if (enr.get("progress") or 0) < 1.0:
+        raise HTTPException(status_code=400, detail="not_completed")
+    course = await db.courses.find_one({"course_id": course_id}, {"_id": 0})
+    if not course:
+        raise HTTPException(status_code=404, detail="course_not_found")
+
+    cert_id = enr.get("certificate_id") or f"cert_{uuid.uuid4().hex[:12]}"
+    issued_at = enr.get("certificate_issued_at") or datetime.now(timezone.utc)
+    if not enr.get("certificate_id"):
+        await db.enrollments.update_one(
+            {"enrollment_id": enr["enrollment_id"]},
+            {"$set": {"certificate_id": cert_id, "certificate_issued_at": issued_at}},
+        )
+    if issued_at.tzinfo is None:
+        issued_at = issued_at.replace(tzinfo=timezone.utc)
+
+    pdf_bytes = await run_in_threadpool(
+        _render_certificate_pdf,
+        user["name"],
+        course["title"],
+        course.get("instructor_name", ""),
+        issued_at,
+        cert_id,
+    )
+    filename = f"certificado-{course['course_id']}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{filename}"'},
+    )
 
 
 # ---------- Seed ----------
@@ -675,6 +869,7 @@ async def on_startup():
     await db.lessons.create_index("lesson_id", unique=True)
     await db.enrollments.create_index([("user_id", 1), ("course_id", 1)], unique=True)
     await db.file_tokens.create_index("expires_at", expireAfterSeconds=0)
+    await db.coupons.create_index("code", unique=True)
 
     if await db.courses.count_documents({}) == 0:
         for s in SEED_COURSES:

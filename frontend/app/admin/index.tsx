@@ -59,6 +59,21 @@ export default function AdminHome() {
       >
         <Text style={styles.subtitle}>Gerencie seus cursos e vídeos</Text>
 
+        <Pressable
+          onPress={() => router.push("/admin/coupons" as any)}
+          style={styles.couponsLink}
+          testID="admin-open-coupons"
+        >
+          <View style={styles.couponsIcon}>
+            <Ionicons name="pricetag" size={20} color={colors.brandSecondary} />
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.couponsTitle}>Cupons de Desconto</Text>
+            <Text style={styles.couponsSub}>Criar cupons com % e validade</Text>
+          </View>
+          <Ionicons name="chevron-forward" size={20} color={colors.onSurfaceSecondary} />
+        </Pressable>
+
         {loading ? (
           <ActivityIndicator color={colors.brandPrimary} style={{ marginTop: spacing.xl }} />
         ) : courses.length === 0 ? (
@@ -111,6 +126,10 @@ const styles = StyleSheet.create({
   editText: { color: colors.brandPrimary, fontSize: 12, fontWeight: "700" },
   fab: { position: "absolute", right: spacing.xl, flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: colors.brandPrimary, paddingHorizontal: spacing.lg, paddingVertical: 14, borderRadius: radius.pill },
   fabText: { color: colors.onBrandPrimary, fontWeight: "800" },
+  couponsLink: { flexDirection: "row", alignItems: "center", gap: spacing.md, backgroundColor: colors.surfaceSecondary, borderRadius: radius.md, padding: spacing.md, marginBottom: spacing.lg, borderWidth: 1, borderColor: colors.border },
+  couponsIcon: { width: 40, height: 40, borderRadius: radius.md, backgroundColor: colors.brandTertiary, alignItems: "center", justifyContent: "center" },
+  couponsTitle: { color: colors.onSurface, fontWeight: "700", fontSize: 15 },
+  couponsSub: { color: colors.onSurfaceSecondary, fontSize: 12, marginTop: 2 },
   body: { color: colors.onSurface, fontSize: 15 },
   linkBtn: { padding: spacing.md },
   linkText: { color: colors.brandPrimary, fontWeight: "700" },

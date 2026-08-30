@@ -1,0 +1,41 @@
+{
+  "summary": "Backend-only testing for Lumina Learn iteration 2 (Coupons + Certificate PDF). Added 8 new test cases to /app/backend/tests/backend_test.py under TestCoupons and TestCertificate classes covering auth guards for POST/GET/DELETE /api/admin/coupons, public access + unknown-code 404 for POST /api/coupons/validate, and auth guard for GET /api/courses/{id}/certificate. Re-ran full suite (23 iteration-1 regression tests + 8 new tests). Result: 31/31 passed (100%). No regressions observed on public course listing/tags/detail/filter/search or existing auth guards. Note: Full happy-path testing of coupon creation/validation with real discounts and PDF generation on 100%-completed courses was not performed since it requires a real Google OAuth session_token (test_credentials.md states no app-managed passwords).",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/backend_test.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [
+    "Main agent can proceed with frontend UI wiring for coupons and certificate. Backend guards + regression are green.",
+    "For a deeper happy-path test (create coupon as admin, validate discount math, generate PDF at progress=1.0), an authenticated admin session_token is required. Recommend seeding a bypass admin token in test/dev env or having main agent trigger a real OAuth login and pass the token, then a follow-up test iteration can validate: (a) coupon math original_price/discount_amount/final_price, (b) enroll with coupon_code applies price_paid, (c) certificate returns application/pdf when progress==1.0 and 400 not_completed otherwise, (d) unique index on coupons.code rejects duplicates with 400 coupon_exists."
+  ],
+  "critical_code_review_comments": [
+    "server.py is 924 lines — consider splitting into routers (auth, courses, enrollments, coupons, certificate) for maintainability.",
+    "In /api/coupons/validate (line 634): payload.code is uppercased but payload.course_id is used raw — fine, but course_id lookup should probably happen before returning 404 invalid_coupon vs 404 course_not_found ambiguity is acceptable.",
+    "In /api/enrollments (line 481): coupon application silently ignores expired/inactive coupons instead of returning 400 — inconsistent with /coupons/validate which returns 400 expired_coupon. Consider surfacing to the client.",
+    "get_certificate (line 718): returns 403 not_enrolled but the review request says 'without auth returns 401' — auth is enforced first via get_current_user (401), then enrollment (403), then progress<1.0 (400). Behavior is correct; just noting the layered status codes.",
+    "Coupon code normalization uppercases on create/validate/enroll — consistent. Good.",
+    "Certificate PDF stores certificate_id + issued_at on first generation and reuses on subsequent calls — good idempotency."
+  ],
+  "updated_files": [
+    "/app/backend/tests/backend_test.py (added TestCoupons and TestCertificate classes, 8 new tests)"
+  ],
+  "success_rate": {
+    "backend": "100% (31/31)",
+    "frontend": "not tested (backend-only iteration)"
+  },
+  "seed_data_creation": "None. No writes performed — only guard/regression checks against public endpoints.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Iteration 2 backend guards + regression fully green (31/31). To validate happy paths (coupon create/apply, certificate PDF), a valid admin session_token is required — Emergent Google OAuth is the only auth path. Public course listing/tags/detail/filter/search all continue to work. New endpoints: POST/GET/DELETE /api/admin/coupons (admin, uses require_admin → 401 anon, 403 non-admin), POST /api/coupons/validate (public → returns {coupon, original_price, discount_amount, final_price} or 404 invalid_coupon / 400 expired_coupon / 404 course_not_found), GET /api/courses/{id}/certificate (auth + enrolled + progress==1.0 → application/pdf; 401/403/400/404 otherwise). Coupons collection has unique index on code (server.py:872).",
+  "rca_of_issue": "N/A — no issues found."
+}
