@@ -1,0 +1,187 @@
+{
+  "app_name": "Lumina Learn",
+  "personality": "6 Glass / Luxe DARK",
+  "personality_one_liner": "A cinematic, immersive e-learning experience blending deep dark surfaces with vibrant orange and purple accents to inspire focus and modern tech mastery.",
+  "color": {
+    "surface": "#0D0D12",
+    "onSurface": "#F8F8F8",
+    "surfaceSecondary": "#1A1A24",
+    "onSurfaceSecondary": "#A1A1AA",
+    "surfaceTertiary": "#252533",
+    "onSurfaceTertiary": "#C2C2CC",
+    "surfaceInverse": "#FFFFFF",
+    "onSurfaceInverse": "#000000",
+    "brand": "#FF6B35",
+    "brandPrimary": "#FF6B35",
+    "onBrandPrimary": "#FFFFFF",
+    "brandSecondary": "#9D4EDD",
+    "onBrandSecondary": "#FFFFFF",
+    "brandTertiary": "#371B5A",
+    "onBrandTertiary": "#E9D5FF",
+    "success": "#10B981",
+    "onSuccess": "#FFFFFF",
+    "warning": "#F59E0B",
+    "onWarning": "#1F2937",
+    "error": "#EF4444",
+    "onError": "#FFFFFF",
+    "info": "#3B82F6",
+    "onInfo": "#FFFFFF",
+    "border": "#2D2D3B",
+    "borderStrong": "#4B4B63",
+    "divider": "#22222E"
+  },
+  "typography": {
+    "displayFontFamily": "Outfit",
+    "textFontFamily": "Plus Jakarta Sans",
+    "scale": {
+      "sm": 12,
+      "base": 14,
+      "lg": 16,
+      "xl": 20,
+      "2xl": 24
+    }
+  },
+  "spacing": {
+    "rule": "Generous vertical breathing room for cinematic feel; cards should never be flush to the edge. Forms and lists use structured layout.",
+    "xs": 4,
+    "sm": 8,
+    "md": 12,
+    "lg": 16,
+    "xl": 24,
+    "2xl": 32,
+    "3xl": 48
+  },
+  "radius_tokens": {
+    "sm": 6,
+    "md": 12,
+    "lg": 20,
+    "pill": 999
+  },
+  "shadow_tier": "0",
+  "navigation": "bottom_tabs",
+  "icon_set": "Phosphor",
+  "glassmorphism": {
+    "enabled": true,
+    "do's": [
+      "Use glass effect for bottom tab bar, sticky video player header, and floating action buttons.",
+      "Apply translucent tinted base (≥75% of surface) underneath glass in dark mode to ensure foreground readability."
+    ],
+    "dont's": [
+      "Never apply glass to form fields, individual course list items, or body text regions."
+    ]
+  },
+  "platform_libraries": {
+    "glass": {
+      "ios": "expo-glass-effect",
+      "android": "expo-blur",
+      "low_end_android_fallback": "solid surfaceSecondary"
+    },
+    "image": "expo-image",
+    "blur": "expo-blur",
+    "bottom_sheet": "@gorhom/bottom-sheet",
+    "animation": "react-native-reanimated",
+    "gesture": "react-native-gesture-handler",
+    "video": "expo-video"
+  },
+  "screens": [
+    {
+      "name": "Auth",
+      "purpose": "A streamlined entry point featuring cinematic brand imagery and a single 'Continue with Google' button anchored at the bottom.",
+      "states": {
+        "loading": "Centered brand-colored spinner over full-screen dark background.",
+        "empty": "N/A",
+        "error": "Standard alert or inline red text, offering retry for Google sign-in."
+      },
+      "layout": "Full-bleed hero image at the top with a vertical gradient scrim (transparent to surface color) blending into a solid surface bottom where the Google Auth button is fixed."
+    },
+    {
+      "name": "Home (Student)",
+      "purpose": "Discover top courses through immersive featured hero cards and horizontal categories.",
+      "states": {
+        "loading": "Skeleton UI for hero carousel and horizontal lists.",
+        "empty": "Illustration of an empty bookshelf with 'No courses available right now' text.",
+        "error": "Readable message 'Unable to load courses' with a primary retry button."
+      },
+      "layout": "Sticky glass header (Greeting + Profile avatar). Hero carousel showing featured courses (full image cards with a dark gradient scrim at the bottom for title/price). Below that, a horizontally scrolling row of tags/labels using brandTertiary pills. Finally, 'Continue Watching' and 'Trending' vertical lists. Padding lg on edges."
+    },
+    {
+      "name": "Search & Explore",
+      "purpose": "Browse and filter the marketplace catalog by categories and labels.",
+      "states": {
+        "loading": "Skeleton grids.",
+        "empty": "Magnifying glass illustration with 'No courses found for this label'.",
+        "error": "Error loading catalog, retry button."
+      },
+      "layout": "Search bar at top inside surfaceSecondary. Sticky row of filter chips below it. Main content is a 2-column grid of course cards or a detailed vertical list with thumbnail left, title right. Safe area bottom padding for Tab Bar."
+    },
+    {
+      "name": "Course Details & Video Player",
+      "purpose": "Core learning environment showing class videos at the top and segmented details below.",
+      "states": {
+        "loading": "Spinner in the video player area, skeleton text for course details.",
+        "empty": "No lessons available state.",
+        "error": "Video playback error overlay with a 'Tap to Retry' button."
+      },
+      "layout": "expo-video player occupies the top of the screen (16:9 aspect ratio). Below the video, a segmented control (Overview, Lessons, Instructor) using brandSecondary (Purple) for the active indicator. A sticky bottom container (glass or solid surfaceSecondary) with the primary CTA 'Enroll Now - Simulated Checkout' pinned above the safe area."
+    },
+    {
+      "name": "My Learning",
+      "purpose": "The student's library of enrolled courses and tracking progress.",
+      "states": {
+        "loading": "Skeleton list rows.",
+        "empty": "Illustration of a student with text 'Start your learning journey' and a 'Browse Courses' CTA.",
+        "error": "Unable to fetch your courses."
+      },
+      "layout": "Vertical list of enrolled courses. Each card features a thumbnail, course title, and a prominent progress bar in brandSecondary (Purple). Layout uses single column, 100% width minus lg margins."
+    },
+    {
+      "name": "Admin Dashboard",
+      "purpose": "Management hub for course creators to upload videos, edit details, and manage tags.",
+      "states": {
+        "loading": "Skeleton form rows.",
+        "empty": "'No courses created yet' with 'Create New Course' CTA.",
+        "error": "Failed to load admin data."
+      },
+      "layout": "Tab-based or list-based admin home showing active courses. 'Create Course' FAB (Floating Action Button). Forms use single-column layout, labels above inputs, and a sticky 'Save Course / Upload Video' button at the bottom inside KeyboardAvoidingView."
+    }
+  ],
+  "haptics": {
+    "primary_button_press": "impactMedium",
+    "tab_change": "selection",
+    "video_play_pause": "impactLight",
+    "enrollment_success": "notificationSuccess",
+    "tag_select": "selection"
+  },
+  "images": {
+    "auth_background": {
+      "url": "https://images.unsplash.com/photo-1614741118887-7a4ee193a5fa?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA1MTN8MHwxfHNlYXJjaHwxfHxjb2RpbmclMjBwcm9ncmFtbWluZyUyMGxhcHRvcCUyMGRhcmt8ZW58MHx8fHwxNzg4MDU3NDQ5fDA&ixlib=rb-4.1.0&q=85",
+      "alt": "Dark coding workspace setting the cinematic tone for auth"
+    },
+    "hero_course_1": {
+      "url": "https://images.unsplash.com/photo-1607799279861-4dd421887fb3?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA1MTN8MHwxfHNlYXJjaHwzfHxjb2RpbmclMjBwcm9ncmFtbWluZyUyMGxhcHRvcCUyMGRhcmt8ZW58MHx8fHwxNzg4MDU3NDQ5fDA&ixlib=rb-4.1.0&q=85",
+      "alt": "Colorful code on a laptop for coding masterclass featured card"
+    },
+    "hero_course_2": {
+      "url": "https://images.unsplash.com/photo-1586717799252-bd134ad00e26?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA1Mjh8MHwxfHNlYXJjaHwyfHx1aSUyMHV4JTIwZGVzaWduJTIwd29ya3NwYWNlJTIwbW9kZXJufGVufDB8fHx8MTc4ODA1NzQ0OXww&ixlib=rb-4.1.0&q=85",
+      "alt": "UI/UX design workspace for design featured course"
+    },
+    "instructor_avatar_1": {
+      "url": "https://images.unsplash.com/photo-1587397845856-e6cf49176c70?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA1OTN8MHwxfHNlYXJjaHwyfHxwcm9mZXNzaW9uYWwlMjBwb3J0cmFpdCUyMGZhY2V8ZW58MHx8fHwxNzg4MDU3NDQ5fDA&ixlib=rb-4.1.0&q=85",
+      "alt": "Male instructor portrait"
+    },
+    "instructor_avatar_2": {
+      "url": "https://images.unsplash.com/photo-1494790108377-be9c29b29330?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA1OTN8MHwxfHNlYXJjaHwzfHxwcm9mZXNzaW9uYWwlMjBwb3J0cmFpdCUyMGZhY2V8ZW58MHx8fHwxNzg4MDU3NDQ5fDA&ixlib=rb-4.1.0&q=85",
+      "alt": "Female instructor portrait"
+    }
+  },
+  "instructions_to_main_agent": [
+    "Strictly follow the 6 Glass / Luxe DARK personality. Use the provided midnight dark tokens (surface: #0D0D12, surfaceSecondary: #1A1A24) paired with high-contrast Orange (#FF6B35) for primary CTAs and Purple (#9D4EDD) for active states/progress bars.",
+    "Implement Google Authentication only as requested. The login screen should be cinematic and video/image heavy to reflect premium learning.",
+    "For the Course Details screen, build a layout featuring expo-video at the top (16:9), followed by a segmented control for toggling between Course Info and Class List. Keep the 'Enroll' CTA sticky at the bottom.",
+    "Always apply a gradient scrim (transparent to surfaceInverse at 70%+) behind text on hero/image cards to ensure readability against dynamic imagery.",
+    "Build a separate Admin workflow/dashboard for course creation, which includes mocking object storage video upload and metadata/tag inputs. Ensure form inputs are cleanly stacked with a sticky 'Save' button.",
+    "Ensure 'My Learning' tab distinctly shows progress indicators via the brandSecondary purple color on each enrolled course card.",
+    "Incorporate haptics via expo-haptics mapping to the included JSON configuration for actions like 'Enroll', tab switching, and video play/pause.",
+    "Avoid blue/indigo completely except for the allowed purple/orange palette. Do not use generic icons or placeholders; use the provided Unsplash URLs for real UI feel."
+  ]
+}
